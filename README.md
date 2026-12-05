@@ -159,6 +159,11 @@ Todas as macros abaixo são executadas em **Ferramentas ▸ Macros ▸ Executar 
 - Sem datas, baixa a série inteira. Segundo o Portal de Dados Abertos do BCB, desde 26/03/2025 a API (formatos JSON e CSV) limita as consultas por período a **10 anos nas séries diárias**. Séries mensais e anuais (como o IGP-M) costumam vir inteiras numa só requisição; nas diárias, o pedido sem filtro é recusado e a macro refaz sozinha em janelas de `JANELA_ANOS` anos (3 por padrão), do período mais recente para o mais antigo, parando ao passar do início da série.
 - Se você informar datas com intervalo maior que 10 anos, a macro também divide em janelas.
 - Valores ausentes ficam em **branco**, não zero.
+- **Linhas de apoio.** Acima do cabeçalho da tabela, duas linhas mostram, para cada série:
+  - `Último dado`: a data do último valor disponível, com cor de fundo comparando com o que a tabela tinha antes da atualização: **verde** = houve alteração (data mais recente, valores revisados pela fonte ou série nova), **amarelo** = mantido (mesma última data e mesmos valores), **vermelho** = erro (o download falhou);
+  - `Atualização`: data e hora da última atualização bem-sucedida. Numa série que falhou, a coluna antiga é mantida, essa data **não muda** e ganha um **⚠** (`⚠ nunca atualizada` se nunca deu certo).
+
+  A comparação é sempre com a execução anterior: se você atualizar duas vezes seguidas, a segunda mostra amarelo (mantido). O cabeçalho (`Data`, nomes das séries) passa a ficar na **linha 3** e os dados começam na 4; se isso afetaria referências suas, coloque `LINHAS_APOIO = False` no topo do script para manter o layout antigo (cabeçalho na linha 1). Ideia sugerida por um leitor no LinkedIn.
 
 ### Ipeadata — `AtualizarIpeadata`
 
@@ -172,6 +177,7 @@ Funciona como o SGS, com as abas `Parametros_Ipeadata` e `Tabela_Ipeadata`:
 | **E** / **F** | Status por linha / log geral (preenchidos pela macro) |
 
 - A API devolve a série inteira; o filtro de datas é aplicado depois do download.
+- As **linhas de apoio** (último dado e atualização, descritas na seção do SGS) valem também aqui.
 - Séries com **vários territórios** (estados, regiões…) ganham uma coluna por território: `descrição [código do território]` (limite de 100 territórios por série).
 
 ### Download em segundo plano
@@ -279,6 +285,7 @@ Cada script tem, **no topo do arquivo**, um bloco de constantes que você pode e
 | `TIMEOUT_EXISTENCIA_SEGUNDOS` | `8` (só SGS) | Espera máxima pela checagem "a série existe?". É o tempo gasto por uma série inexistente |
 | `VERIFICAR_EXISTENCIA` | `True` (só SGS) | Faz a checagem rápida antes de baixar (uma requisição pequena a mais por série) |
 | `JANELA_ANOS` | `3` (só SGS) | Tamanho das janelas quando a API recusa o pedido sem filtro (séries diárias). O máximo permitido pelo BCB é 10 |
+| `LINHAS_APOIO` | `True` | Linhas `Último dado` (colorida: verde = alterou, amarelo = manteve, vermelho = erro) e `Atualização` acima da tabela; `False` volta ao layout antigo (cabeçalho na linha 1) |
 | `MAX_THREADS` | `4` | Downloads simultâneos |
 | `CONEXAO_RAPIDA_SEGUNDOS` | `2.0` | Espera por cada endereço do servidor ao conectar (evita travar num endereço fora do ar) |
 | `PREFERIR_IPV4` | `True` | Tenta o IPv4 antes do IPv6 nesses servidores |
@@ -303,7 +310,7 @@ Depois de editar um arquivo, salve-o na pasta de scripts. Se a mudança não sur
 ## Solução de problemas
 
 **As macros não aparecem em "Minhas macros".**
-Confira se os arquivos estão em `…/user/Scripts/python/` do perfil certo (veja [Como achar a pasta certa](#como-achar-a-pasta-certa-vale-para-qualquer-sistema)). No Linux, confirme que o pacote de suporte a Python está instalado ([Requisitos](#requisitos)). Feche e abra o LibreOffice.
+Confira se os arquivos estão em `…/user/Scripts/python/` do perfil certo (veja [Como achar a pasta certa](#como-achar-a-pasta-certa)). No Linux, confirme que o pacote de suporte a Python está instalado ([Requisitos](#requisitos)). Feche e abra o LibreOffice.
 
 **O botão "Editar" não abre nada.**
 É esperado para Python. Edite o `.py` num editor de texto.
