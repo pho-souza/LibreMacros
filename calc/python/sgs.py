@@ -31,6 +31,7 @@ Instalação: copie para a pasta de scripts Python do usuário
 e execute AtualizarSGS por Ferramentas > Macros > Executar macro.
 NÃO foi testado dentro do LibreOffice.
 """
+import re
 import gzip
 import json
 import socket
@@ -68,6 +69,10 @@ URL = URL_SEM_FILTRO + "&dataInicial={ini}&dataFinal={fim}"
 URL_ULTIMOS = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados/ultimos/1?formato=json"
 
 # CellFlags: VALUE(1) + DATETIME(2) + STRING(4) + FORMULA(16) + HARDATTR(32)
+LINHAS_APOIO = True           # True = 2 linhas acima do cabeçalho da tabela: "Último dado" (data; fundo verde = houve alteração, amarelo = mantido, vermelho = erro) e "Atualização" (data e hora)
+COR_SITUACAO = {"alterado": 0xC6EFCE, "mantido": 0xFFEB9C, "falhou": 0xFFC7CE}   # fundo de "Último dado": verde = houve alteração, amarelo = mantido, vermelho = erro
+ROTULO_ULTIMO_VALOR = "Último dado"
+ROTULO_ATUALIZACAO = "Atualização"
 LIMPAR = 1 | 2 | 4 | 16 | 32
 
 
@@ -392,26 +397,66 @@ def _log(aba, msg):
 
 
 def _ler_tabela_anterior(aba):
-    """Lê a tabela atual do destino. Devolve ({cabeçalho: {data: valor}}, dados brutos, área usada)."""
+    """Lê a tabela atual do destino (com ou sem linhas de apoio; o cabeçalho é a linha cuja coluna A é 'Data').
+    Devolve ({cabeçalho: {data: valor}}, dados brutos, área usada, {cabeçalho: última atualização OK})."""
     cursor = aba.createCursor()
     cursor.gotoEndOfUsedArea(False)
     ult = cursor.RangeAddress
     dados = aba.getCellRangeByPosition(0, 0, max(ult.EndColumn, 0), max(ult.EndRow, 0)).getDataArray()
-    antigo = {}
-    if len(dados) > 1 and len(dados[0]) > 1:
-        for j in range(1, len(dados[0])):
+    h = next((i for i, l in enumerate(dados[:8]) if str(l[0]).strip() == "Data"), 0)
+    antigo, atualizacoes = {}, {}
+    if len(dados) > h + 1 and len(dados[h]) > 1:
+        linha_atu = next((l for l in dados[:h] if str(l[0]).strip() in (ROTULO_ATUALIZACAO, "Situação", "Última atualização OK")), None)
+        for j in range(1, len(dados[h])):
             coluna = {}
-            for r in range(1, len(dados)):
+            for r in range(h + 1, len(dados)):
                 d, v = dados[r][0], dados[r][j]
                 if isinstance(d, float) and isinstance(v, float):
                     coluna[d] = v
-            antigo[str(dados[0][j])] = coluna
-    return antigo, dados, ult
+            nome = str(dados[h][j])
+            antigo[nome] = coluna
+            if linha_atu is not None and str(linha_atu[j]).strip():
+                achados = re.findall(r"\d\d/\d\d/\d{4} \d\d:\d\d", str(linha_atu[j]))
+                if achados:
+                    atualizacoes[nome] = achados[-1]        # hora da última atualização OK (fim do texto)
+    return antigo, dados, ult, atualizacoes
 
 
-def _escrever(doc, aba, nomes, resultados, ult, backup):
+def _fmt_ult(r):
+    return max(r) if r else ""
+
+
+def _fmt_data(serial):
+    return (EPOCA_CALC + timedelta(days=int(serial))).strftime("%d/%m/%Y")
+
+
+def _situacao(antes, agora):
+    """Compara a série como estava na tabela (antes; None = não existia) com a recém-baixada. Devolve (texto, estado)."""
+    if not agora:
+        return "sem dados", "mantido"
+    if not antes:
+        return "NOVA SÉRIE", "nova"
+    u_antes, u_agora = max(antes), max(agora)
+    revisado = any(abs(v - antes[d]) > 1e-9 for d, v in agora.items() if d in antes)
+    if u_agora > u_antes:
+        return "▲ NOVO DADO (era %s)%s" % (_fmt_data(u_antes), " + revisões" if revisado else ""), "novo"
+    if u_agora < u_antes:
+        return "▼ MENOS DADOS (era %s)" % _fmt_data(u_antes), "revisado"
+    if revisado:
+        return "✎ REVISADO (mesma última data)", "revisado"
+    return "= MANTIDO", "mantido"
+
+
+def _escrever(doc, aba, nomes, resultados, ult, backup, apoio=None):
+    """apoio: por coluna, (texto da situação, estado) — estado: novo, revisado, mantido, nova ou falhou."""
     datas = sorted(set().union(*(r.keys() for r in resultados)))
-    dados = [("Data",) + tuple(nomes)]
+    desloc = 2 if LINHAS_APOIO else 0
+    dados = []
+    if LINHAS_APOIO:
+        apoio = apoio or [("", "mantido")] * len(nomes)
+        dados.append((ROTULO_ULTIMO_VALOR,) + tuple(_fmt_ult(r) for r in resultados))
+        dados.append((ROTULO_ATUALIZACAO,) + tuple(a[0] for a in apoio))
+    dados.append(("Data",) + tuple(nomes))
     for d in datas:
         dados.append((d,) + tuple(r.get(d, "") for r in resultados))   # "" = célula vazia
     n_lin, n_col = len(dados), len(nomes) + 1
@@ -428,13 +473,26 @@ def _escrever(doc, aba, nomes, resultados, ult, backup):
         k_num = formatos.getFormatIndex(
             uno.getConstantByName("com.sun.star.i18n.NumberFormatIndex.NUMBER_1000DEC2"), locale)
 
-        cab = aba.getCellRangeByPosition(0, 0, n_col - 1, 0)
+        negrito = uno.getConstantByName("com.sun.star.awt.FontWeight.BOLD")
+        cab = aba.getCellRangeByPosition(0, desloc, n_col - 1, desloc)
         cab.CellBackColor = 0xADD8E6
-        cab.CharWeight = uno.getConstantByName("com.sun.star.awt.FontWeight.BOLD")
-        if n_lin > 1:
-            aba.getCellRangeByPosition(0, 1, 0, n_lin - 1).NumberFormat = k_data
+        cab.CharWeight = negrito
+        if LINHAS_APOIO:
+            ap = aba.getCellRangeByPosition(0, 0, n_col - 1, 1)
+            ap.CellBackColor = 0xEEEEEE
+            ap.CharHeight = 9
+            ap.HoriJustify = 2                      # centralizado
+            aba.getCellRangeByPosition(0, 0, 0, 1).CharWeight = negrito
+            aba.getCellRangeByPosition(0, 0, 0, 1).HoriJustify = 0
             if n_col > 1:
-                aba.getCellRangeByPosition(1, 1, n_col - 1, n_lin - 1).NumberFormat = k_num
+                aba.getCellRangeByPosition(1, 0, n_col - 1, 0).NumberFormat = k_data
+            for j, (_, estado) in enumerate(apoio, start=1):
+                if estado in COR_SITUACAO:          # cor da célula "Último dado"
+                    aba.getCellByPosition(j, 0).CellBackColor = COR_SITUACAO[estado]
+        if n_lin > desloc + 1:
+            aba.getCellRangeByPosition(0, desloc + 1, 0, n_lin - 1).NumberFormat = k_data
+            if n_col > 1:
+                aba.getCellRangeByPosition(1, desloc + 1, n_col - 1, n_lin - 1).NumberFormat = k_num
         cab.Columns.OptimalWidth = True
     except Exception:
         try:    # tenta devolver o que havia antes
@@ -443,7 +501,7 @@ def _escrever(doc, aba, nomes, resultados, ult, backup):
         except Exception:
             pass
         raise
-    return n_lin - 1
+    return len(datas)
 
 
 # ---------------------------------------------------------------- execução (comum)
@@ -545,8 +603,9 @@ def _aviso_final(doc, texto, gancho=None):
 def _concluir(doc, aba_par, aba_dest, series, status, retornos, t_download=None):
     """Monta a tabela e os status. Roda sempre na thread principal."""
     agora = datetime.now().strftime("%H:%M:%S")
-    anterior, backup, ult = _ler_tabela_anterior(aba_dest)
-    nomes, resultados = [], []
+    carimbo = datetime.now().strftime("%d/%m/%Y %H:%M")
+    anterior, backup, ult, atualizacoes = _ler_tabela_anterior(aba_dest)
+    nomes, resultados, apoio = [], [], []
     n_ok = 0
     for s, (partes, erro, stats) in zip(series, retornos):
         if erro is None:
@@ -555,6 +614,8 @@ def _concluir(doc, aba_par, aba_dest, series, status, retornos, t_download=None)
             for terr, valores in partes:
                 nomes.append(s["nome"] if not terr else "%s [%s]" % (s["nome"], terr))
                 resultados.append(valores)
+                _, estado = _situacao(anterior.get(nomes[-1]), valores)
+                apoio.append((carimbo, "mantido" if estado == "mantido" else "alterado"))
             if linhas == 0:
                 status[s["linha"]] = ("AVISO: sem dados no período (%s)" % agora, "aviso")
             else:
@@ -566,6 +627,7 @@ def _concluir(doc, aba_par, aba_dest, series, status, retornos, t_download=None)
             for n, c in antigas:        # mantém a coluna que já existia na tabela
                 nomes.append(n)
                 resultados.append(c)
+                apoio.append(("⚠ %s" % (atualizacoes.get(n) or "nunca atualizada"), "falhou"))
             status[s["linha"]] = ("ERRO: %s | %s (%s)%s" % (
                 erro, "dados anteriores mantidos" if antigas else "sem dados anteriores", agora,
                 _resumo_stats(stats)), "erro")
@@ -582,7 +644,7 @@ def _concluir(doc, aba_par, aba_dest, series, status, retornos, t_download=None)
     t_pos = 0.0
     resumo = ""
     try:
-        n = _escrever(doc, aba_dest, nomes, resultados, ult, backup)
+        n = _escrever(doc, aba_dest, nomes, resultados, ult, backup, apoio)
         t_gravacao = time.time() - t_gravacao
         resumo = "Atualizado em %s: %d série(s) ok, %d com erro, %d linha(s). Tempo: download %s, gravação %.1f s." % (
             datetime.now().strftime("%d/%m/%Y %H:%M:%S"), n_ok, n_erro, n,
